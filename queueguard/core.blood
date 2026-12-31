@@ -1,0 +1,178 @@
+namespace queueguard
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Job {
+    id: i64,
+    idem_key: str,
+    payload: str,
+    state: str,
+    attempts: i64,
+    max_attempts: i64,
+    available_at: i64,
+    token: i64,
+    worker: Option<str>,
+    lease_until: Option<i64>,
+    result: Option<str>,
+    last_error: Option<str>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Event {
+    id: i64,
+    job_id: i64,
+    kind: str,
+    token: i64,
+    at: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reject { Invalid, Conflict, StaleLease, Schema }
+
+pub fn now_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn valid_time(now: i64) -> bool { now >= 0 && now <= 4_000_000_000 }
+
+pub fn init() needs { sql.Db } fails { sql.Error, Reject } {
+    sql.exec_script(r#"CREATE TABLE IF NOT EXISTS queue_meta(version INTEGER PRIMARY KEY CHECK(version = 1));
+    INSERT OR IGNORE INTO queue_meta(version) VALUES(1);
+    CREATE TABLE IF NOT EXISTS jobs(
+      id INTEGER PRIMARY KEY, idem_key TEXT NOT NULL UNIQUE CHECK(length(idem_key) BETWEEN 1 AND 128),
+      payload TEXT NOT NULL CHECK(length(payload) BETWEEN 1 AND 16384),
+      state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','dead')),
+      attempts INTEGER NOT NULL CHECK(attempts >= 0),
+      max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10 AND attempts <= max_attempts),
+      available_at INTEGER NOT NULL, token INTEGER NOT NULL CHECK(token = attempts),
+      worker TEXT, lease_until INTEGER, result TEXT, last_error TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      CHECK((state='running' AND worker IS NOT NULL AND lease_until IS NOT NULL) OR (state!='running' AND worker IS NULL AND lease_until IS NULL)),
+      CHECK((state='succeeded' AND result IS NOT NULL) OR (state!='succeeded' AND result IS NULL))
+    );
+    CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(state,available_at,id);
+    CREATE INDEX IF NOT EXISTS jobs_expired ON jobs(state,lease_until);
+    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id), kind TEXT NOT NULL, token INTEGER NOT NULL, at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS events_job ON events(job_id,id);"#)?
+    let version = sql"SELECT count(*) FROM queue_meta WHERE version = 1".scalar<i64>()?
+    if version != 1 { fail Reject.Schema }
+}
+
+priv fn audit(job: Job, kind: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO events(job_id,kind,token,at) VALUES(${job.id},$kind,${job.token},$at)".exec()?
+}
+
+pub fn enqueue(key: str, payload: str, max_attempts: i64, now: i64) -> Job needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) || key.len() == 0 || key.len() > 128 || payload.len() == 0 || payload.len() > 16384 || max_attempts < 1 || max_attempts > 10 { fail Reject.Invalid }
+    sql.tx_write(|mut tx: sql.Tx| -> Job {
+        provide { sql.InTx(tx.id()) } {
+            let created = sql"INSERT INTO jobs(idem_key,payload,state,attempts,max_attempts,available_at,token,created_at,updated_at) VALUES($key,$payload,'queued',0,$max_attempts,$now,0,$now,$now) ON CONFLICT(idem_key) DO NOTHING RETURNING *".returning_opt<Job>()?
+            match created {
+                .Some(job) => { audit(job,"enqueued",now)?; job.clone() },
+                .None => {
+                    let old = sql"SELECT * FROM jobs WHERE idem_key=$key".query_one<Job>()?
+                    if old.payload != payload || old.max_attempts != max_attempts { fail Reject.Conflict }
+                    old
+                }
+            }
+        }
+    })?
+}
+
+priv fn recover_inside(now: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let jobs = sql"UPDATE jobs SET state=CASE WHEN attempts>=max_attempts THEN 'dead' ELSE 'queued' END, worker=NULL, lease_until=NULL, available_at=$now, last_error='lease expired', updated_at=$now WHERE id IN (SELECT id FROM jobs WHERE state='running' AND lease_until <= $now ORDER BY lease_until,id LIMIT 100) RETURNING *".returning_all<Job>()?
+    for j in jobs {
+        audit(j, if j.state == "dead" { "lease_exhausted" } else { "lease_expired" }, now)?
+    }
+    jobs.len().to_i64()
+}
+
+pub fn recover(now: i64) -> i64 needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) { fail Reject.Invalid }
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        provide { sql.InTx(tx.id()) } { recover_inside(now)? }
+    })?
+}
+
+pub fn claim(worker: str, lease_seconds: i64, now: i64) -> Option<Job> needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) || worker.len() == 0 || worker.len() > 128 || lease_seconds < 1 || lease_seconds > 3600 { fail Reject.Invalid }
+    let deadline = now + lease_seconds
+    sql.tx_write(|mut tx: sql.Tx| -> Option<Job> {
+        provide { sql.InTx(tx.id()) } {
+            let _ = recover_inside(now)?
+            let pending = sql"SELECT id FROM jobs WHERE state='queued' AND available_at <= $now AND attempts < max_attempts ORDER BY available_at,id LIMIT 1".scalar_opt<i64>()?
+            match pending {
+                .None => .None,
+                .Some(id) => {
+                    let job = sql"UPDATE jobs SET state='running',attempts=attempts+1,token=token+1,worker=$worker,lease_until=$deadline,updated_at=$now WHERE id=$id AND state='queued' RETURNING *".returning_one<Job>()?
+                    audit(job,"claimed",now)?
+                    .Some(move job)
+                }
+            }
+        }
+    })?
+}
+
+pub fn complete(id: i64, worker: str, token: i64, output: str, now: i64) -> Job needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) || id < 1 || token < 1 || worker.len() == 0 || worker.len() > 128 || output.len() > 16384 { fail Reject.Invalid }
+    sql.tx_write(|mut tx: sql.Tx| -> Job {
+        provide { sql.InTx(tx.id()) } {
+            let changed = sql"UPDATE jobs SET state='succeeded',result=$output,worker=NULL,lease_until=NULL,last_error=NULL,updated_at=$now WHERE id=$id AND state='running' AND worker=$worker AND token=$token AND lease_until>$now RETURNING *".returning_opt<Job>()?
+            match changed {
+                .Some(job) => { audit(job,"completed",now)?; job.clone() },
+                .None => fail Reject.StaleLease,
+            }
+        }
+    })?
+}
+
+pub fn retry_delay(attempt: i64) -> i64 {
+    if attempt <= 1 { 1 } else if attempt == 2 { 2 } else if attempt == 3 { 4 } else if attempt == 4 { 8 } else if attempt == 5 { 16 } else if attempt == 6 { 32 } else { 60 }
+}
+
+pub fn fail_job(id: i64, worker: str, token: i64, reason: str, now: i64) -> Job needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) || id < 1 || token < 1 || worker.len() == 0 || worker.len() > 128 || reason.len() == 0 || reason.len() > 1024 { fail Reject.Invalid }
+    sql.tx_write(|mut tx: sql.Tx| -> Job {
+        provide { sql.InTx(tx.id()) } {
+            let current = sql"SELECT * FROM jobs WHERE id=$id AND state='running' AND worker=$worker AND token=$token AND lease_until>$now".query_opt<Job>()?
+            match current {
+                .None => fail Reject.StaleLease,
+                .Some(job) => {
+                    let new_state = if job.attempts >= job.max_attempts { "dead" } else { "queued" }
+                    let next_time = now + retry_delay(job.attempts)
+                    let updated = sql"UPDATE jobs SET state=$new_state,worker=NULL,lease_until=NULL,last_error=$reason,available_at=$next_time,updated_at=$now WHERE id=$id AND token=$token AND state='running' AND worker=$worker AND lease_until>$now RETURNING *".returning_one<Job>()?
+                    audit(updated, if new_state == "dead" { "dead_lettered" } else { "retry_scheduled" }, now)?
+                    updated
+                }
+            }
+        }
+    })?
+}
+
+pub fn renew(id: i64, worker: str, token: i64, seconds: i64, now: i64) -> Job needs { sql.Db } fails { sql.Error, Reject } {
+    if !valid_time(now) || id < 1 || token < 1 || seconds < 1 || seconds > 3600 || worker.len() == 0 || worker.len() > 128 { fail Reject.Invalid }
+    let deadline = now + seconds
+    sql.tx_write(|mut tx: sql.Tx| -> Job {
+        provide { sql.InTx(tx.id()) } {
+            let changed = sql"UPDATE jobs SET lease_until=max(lease_until,$deadline),updated_at=$now WHERE id=$id AND state='running' AND worker=$worker AND token=$token AND lease_until>$now RETURNING *".returning_opt<Job>()?
+            match changed {
+                .Some(job) => { audit(job,"renewed",now)?; job.clone() },
+                .None => fail Reject.StaleLease,
+            }
+        }
+    })?
+}
+
+pub fn get(id: i64) -> Option<Job> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM jobs WHERE id=$id".query_opt<Job>()?
+}
+
+pub fn list(limit: i64) -> Vec<Job> needs { sql.Db } fails { sql.Error, Reject } {
+    if limit < 1 || limit > 1000 { fail Reject.Invalid }
+    sql"SELECT * FROM jobs ORDER BY id DESC LIMIT $limit".query_as<Job>()?
+}
+
+pub fn events(id: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM events WHERE job_id=$id ORDER BY id LIMIT 1000".query_as<Event>()?
+}

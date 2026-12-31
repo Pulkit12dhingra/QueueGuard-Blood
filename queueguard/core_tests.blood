@@ -1,0 +1,123 @@
+namespace queueguard
+
+test "idempotent enqueue and conflict preserve audit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let a = enqueue("key","payload",3,10)?
+        let b = enqueue("key","payload",3,11)?
+        assert a.id == b.id && b.created_at == 10 && b.state == "queued"
+        let conflict = try { let _ = enqueue("key","different",3,12)?; false } catch { Reject.Conflict => true, _ => ? }
+        assert conflict
+        assert list(100)?.len() == 1
+        assert events(a.id)?.len() == 1
+    }
+}
+
+test "atomic claim and fenced completion" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let a = enqueue("job-a","x",3,100)?
+        let .Some(c) = claim("worker-1",10,100)? else { assert false; return }
+        assert c.id == a.id && c.token == 1 && c.attempts == 1 && c.state == "running"
+        assert claim("worker-2",10,100)? is .None
+        let wrong = try { let _ = complete(c.id,"worker-2",1,"bad",101)?; false } catch { Reject.StaleLease => true, _ => ? }
+        assert wrong
+        let done = complete(c.id,"worker-1",c.token,"ok",101)?
+        assert done.state == "succeeded" && done.result == .Some("ok")
+        assert done.lease_until is .None && done.worker is .None
+        let duplicate = try { let _ = complete(c.id,"worker-1",c.token,"again",102)?; false } catch { Reject.StaleLease => true, _ => ? }
+        assert duplicate
+        assert events(a.id)?.len() == 3
+    }
+}
+
+test "expired lease reclaimed and old holder rejected" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let a = enqueue("expiry","x",3,10)?
+        let .Some(first) = claim("same-worker",2,10)? else { assert false; return }
+        let expired = try { let _ = complete(a.id,"same-worker",first.token,"late",12)?; false } catch { Reject.StaleLease => true, _ => ? }
+        assert expired
+        let .Some(second) = claim("same-worker",4,12)? else { assert false; return }
+        assert first.id == second.id && second.token == 2
+        let old = try { let _ = complete(a.id,"same-worker",first.token,"stale",13)?; false } catch { Reject.StaleLease => true, _ => ? }
+        assert old
+        let done = complete(a.id,"same-worker",second.token,"fresh",13)?
+        assert done.result == .Some("fresh") && done.attempts == 2
+        assert events(a.id)?.len() == 5
+    }
+}
+
+test "bounded retry and dead letter" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let a = enqueue("retry","x",2,10)?
+        let .Some(c) = claim("w",10,10)? else { assert false; return }
+        let retry = fail_job(a.id,"w",c.token,"transient",11)?
+        assert retry.state == "queued" && retry.available_at == 12
+        assert claim("w",10,11)? is .None
+        let .Some(c2) = claim("w",10,12)? else { assert false; return }
+        let dead = fail_job(a.id,"w",c2.token,"permanent",13)?
+        assert dead.state == "dead" && dead.attempts == 2
+        assert claim("w",10,100)? is .None
+        assert events(a.id)?.len() == 5
+    }
+}
+
+test "lease renewal prevents early reclaim but expires at boundary" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let a = enqueue("renew","x",2,1)?
+        let .Some(c) = claim("w",5,1)? else { assert false; return }
+        let extended = renew(a.id,"w",c.token,10,3)?
+        assert extended.lease_until == .Some(13)
+        assert claim("other",2,6)? is .None
+        assert recover(12)? == 0
+        assert recover(13)? == 1
+        let .Some(after) = claim("other",2,13)? else { assert false; return }
+        assert after.token == 2
+        assert recover(15)? == 1
+        let .Some(final) = get(a.id)? else { assert false; return }
+        assert final.state == "dead" && final.attempts == 2
+        assert claim("other",2,99)? is .None
+    }
+}
+
+test "invalid inputs fail closed" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        assert (try { let _ = enqueue("","x",2,0)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert (try { let _ = enqueue("k","",2,0)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert (try { let _ = enqueue("k","x",0,0)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert (try { let _ = claim("w",0,0)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert (try { let _ = claim("w",1,-1)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert (try { let _ = list(1001)?; false } catch { Reject.Invalid => true, _ => ? })
+        assert list(100)?.len() == 0
+    }
+}
+
+test "retry policy stays positive bounded and monotonic" (seed: u64, mut random: std.Tape) {
+    let a = random.pick(10).to_i64() + 1
+    assert retry_delay(a) >= 1 && retry_delay(a) <= 60
+    assert retry_delay(a+1) >= retry_delay(a)
+}
+
+test "generated lease failure sequences never allow excess attempts" (seed: u64, mut random: std.Tape) {
+    let max_attempts = random.pick(10).to_i64() + 1
+    let ttl = random.pick(20).to_i64() + 1
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init()?
+        let job = enqueue("property","synthetic",max_attempts,0)?
+        let now = 0i64
+        for i in 1..=(max_attempts.to_u64()) {
+            let .Some(c) = claim("worker",ttl,now)? else { assert false; return }
+            assert c.token == i.to_i64() && c.attempts <= c.max_attempts
+            now = now + ttl
+            assert recover(now)? == 1
+            assert (try { let _ = complete(job.id,"worker",c.token,"late",now)?; false } catch { Reject.StaleLease => true, _ => ? })
+        }
+        let .Some(dead) = get(job.id)? else { assert false; return }
+        assert dead.state == "dead" && dead.attempts == max_attempts
+        assert claim("worker",ttl,now+1)? is .None
+    }
+}

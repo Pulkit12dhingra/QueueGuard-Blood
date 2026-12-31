@@ -1,0 +1,31 @@
+{
+  "utc": "2026-12-31T13:56:13.724138+00:00",
+  "compiler": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+  "release_archive_sha256": "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1",
+  "package_lock_sha256": "7de3ec2cfc4dff1f816d0c057bbd61e3ce0325824fcc6068baecba0a840ca71d",
+  "test_gate": {
+    "blood_tests_passed": 11,
+    "seeded_property_groups": 2,
+    "cases_each": 8,
+    "model_states": 9,
+    "model_edges": 25,
+    "planted_duplicate_mutation_detected": true,
+    "cli_integration_passed": 5,
+    "api_integration_passed": 2,
+    "lint_findings": 0,
+    "full_gate_exit": 0
+  },
+  "binaries": [
+    {
+      "path": "output/queueguard",
+      "bytes": 4772231,
+      "sha256": "6cc02fa75007a0b76c1371d8f1f8cce087439b01a29dbcdd270e6ad2a8f39d81"
+    },
+    {
+      "path": "output/queueguard-api",
+      "bytes": 5153467,
+      "sha256": "dfb524981a5f07d5b9ca35fefb3b63a2c17cc1649649c55d40dff0e52bfddff9"
+    }
+  ],
+  "limits": "Local-only educational prototype; no production safety claim. 16 competing CLI claims, 8 unique jobs, all terminal success; HTTP malformed/oversize requests rejected, graceful signal exits passed. No production data or remote workloads."
+}

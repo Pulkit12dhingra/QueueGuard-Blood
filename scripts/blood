@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+export BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off
+CACHE="$(dirname -- "$ROOT")/.queueguard-blood-cache"
+mkdir -p "$CACHE/pkgs"
+export BLOOD_PKG_CACHE="$CACHE/pkgs"
+export XDG_CACHE_HOME="$CACHE"
+PACKAGE="${QUEUEGUARD_PACKAGE:-queueguard}"
+case "$PACKAGE" in queueguard|queueguard_cli|queueguard_api) ;; *) echo "Invalid package" >&2; exit 2;; esac
+cd "$ROOT/$PACKAGE"
+case "${1:-}" in
+  pkg|guide|--version|--help|new|cache) exec "$ROOT/.toolchain/v0.0.28/blood" "$@" ;;
+  *) exec "$ROOT/.toolchain/v0.0.28/blood" --db "$CACHE/store-$PACKAGE" "$@" ;;
+esac

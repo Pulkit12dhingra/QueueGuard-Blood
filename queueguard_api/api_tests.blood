@@ -1,0 +1,19 @@
+namespace queueguard_api
+
+test "loopback enqueue claim get complete and events" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory, QueueApi.Live, QueueApi.Http.App, http.Call.Loopback } {
+        queueguard.init()?
+        let client = QueueApi.Http.Client { base: "http://local" }
+        assert client.health()?.status == "ok"
+        let a = client.enqueue(EnqueueRequest { key: "k", payload: "synthetic", max_attempts: 3 })?
+        let b = client.enqueue(EnqueueRequest { key: "k", payload: "synthetic", max_attempts: 3 })?
+        assert a.id == b.id
+        let .Some(c) = client.claim(ClaimRequest { worker: "w", lease_seconds: 30 })? else { assert false; return }
+        assert c.id == a.id && c.token == 1
+        assert client.claim(ClaimRequest { worker: "other", lease_seconds: 30 })? is .None
+        let done = client.complete(c.id, CompleteRequest { worker: "w", token: c.token, result: "ok" })?
+        assert done.state == "succeeded" && done.result == .Some("ok")
+        assert client.get(c.id)?.id == done.id
+        assert client.list()?.len() == 1 && client.events(c.id)?.len() == 3
+    }
+}

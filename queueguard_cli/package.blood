@@ -1,0 +1,11 @@
+Package {
+    name: "queueguard_cli"
+    version: "0.1.0"
+    entry: "queueguard_cli.main"
+    caps: [.Clock, .Fs, .Random, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "queueguard", source: .Path { path: "../queueguard" }, caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

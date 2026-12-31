@@ -1,0 +1,80 @@
+namespace queueguard
+
+// Finite specification: one job, two workers, at most two attempts.
+// This proves safety of the abstract state graph, not the SQLite implementation.
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Queued, Running, Succeeded, Dead }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct QueueState {
+    phase: Phase,
+    attempt: u8,
+    holder: u8,
+    completed: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Action { ClaimA, ClaimB, Expire, Retry, Complete, StaleComplete }
+
+@derive(Copy)
+priv struct QueueModel { duplicate_bug: bool = false }
+
+impl verify.Model<QueueState, Action> for QueueModel {
+    fn init(m: QueueModel, mut out: Vec<QueueState>) {
+        out.push(QueueState { phase: .Queued, attempt: 0, holder: 0, completed: 0 })
+    }
+    fn actions(m: QueueModel, s: QueueState, mut out: Vec<Action>) {
+        out.push(.StaleComplete)
+        if s.phase == .Queued && s.attempt < 2 {
+            out.push(.ClaimA)
+            out.push(.ClaimB)
+        }
+        if s.phase == .Running {
+            out.push(.Expire)
+            out.push(.Retry)
+            out.push(.Complete)
+        }
+    }
+    fn step(m: QueueModel, s: QueueState, a: Action) -> Option<QueueState> {
+        match a {
+            .StaleComplete => { if m.duplicate_bug && s.phase == .Succeeded { .Some(QueueState { completed: s.completed+1, ..s }) } else { .Some(s) } },
+            .ClaimA | .ClaimB => {
+                if s.phase != .Queued || s.attempt >= 2 { .None } else {
+                    .Some(QueueState { phase: .Running, attempt: s.attempt+1, holder: if a == .ClaimA { 1 } else { 2 }, completed: s.completed })
+                }
+            },
+            .Expire | .Retry => {
+                if s.phase != .Running { .None } else {
+                    .Some(QueueState { phase: if s.attempt == 2 { .Dead } else { .Queued }, holder: 0, ..s })
+                }
+            },
+            .Complete => {
+                if s.phase != .Running { .None } else {
+                    .Some(QueueState { phase: .Succeeded, holder: 0, completed: s.completed+1, ..s })
+                }
+            }
+        }
+    }
+    fn check(m: QueueModel, s: QueueState, mut broken: Vec<verify.FailureId>) {
+        if s.attempt > 2 {
+            broken.push(verify.FailureId.invariant("attempt cap", .Custom("attempts")))
+        }
+        if s.completed > 1 || (s.completed == 1 && s.phase != .Succeeded) {
+            broken.push(verify.FailureId.invariant("terminal completion", .Custom("completed")))
+        }
+        if (s.phase == .Running && (s.holder == 0 || s.holder > 2)) || (s.phase != .Running && s.holder != 0) {
+            broken.push(verify.FailureId.invariant("lease holder", .Custom("holder")))
+        }
+    }
+}
+
+test "finite queue model proves bounded state safety" {
+    let result = verify.spec<QueueModel, QueueState, Action>(QueueModel {}).try_explore(.{ name: "queue_guard", max_states: .Some(100), max_depth: .Some(20) })
+    assert result.verdict is .Proved { stats: .Graph { states, edges, .. } } && states >= 8 && edges >= 12
+    if result.verdict is .Proved { stats: .Graph { states, edges, .. } } { let _ = dbg(states); let _ = dbg(edges) }
+}
+
+test "model detects a planted duplicate completion defect" {
+    let mutant = verify.spec<QueueModel, QueueState, Action>(QueueModel { duplicate_bug: true }).try_explore(.{ name: "duplicate_bug", max_states: .Some(100), max_depth: .Some(20) })
+    assert mutant.verdict is .Violated { .. }
+}

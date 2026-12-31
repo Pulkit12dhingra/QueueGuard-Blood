@@ -1,0 +1,12 @@
+Package {
+    name: "queueguard_api"
+    version: "0.1.0"
+    entry: "queueguard_api.main"
+    caps: [.Clock, .Fs, .Random, .Stdio, .Env, .Scheduler, .Net, .Process]
+    deps: [
+        Dep { name: "queueguard", source: .Path { path: "../queueguard" }, caps: [.Clock, .Fs, .Random, .Stdio, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
