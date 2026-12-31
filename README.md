@@ -1,5 +1,5 @@
 # QueueGuard
-A small, durable, local-first job queue in the [Blood programming language](https://github.com/anomalyco/blood). A worked systems-engineering project for the BSBA educational series. It demonstrates transactional state changes, idempotent submission, lease fencing, bounded retries, persistence, testable effects and a local HTTP API.
+A small, durable, local-first job queue in the [Blood programming language](https://github.com/anomalyco/blood). A worked systems-engineering project for the [BSBA educational series](https://pulkit12dhingra.github.io/Blog/). It demonstrates transactional state changes, idempotent submission, lease fencing, bounded retries, persistence, testable effects and a local HTTP API.
 
 **Status:** research/education prototype engineered with production-oriented practices, not a production-ready queue. Blood v0.0.28 is pre-alpha. Run only with synthetic jobs on a trusted local machine. The API has no authentication and binds loopback only; do not expose it externally or enable unaudited crypto/TLS.
 
@@ -7,7 +7,7 @@ A small, durable, local-first job queue in the [Blood programming language](http
 - `queueguard/`: core state, schema, transactions, property tests and finite model. No process or network capability.
 - `queueguard_cli/`: user-facing CLI, filesystem/clock and JSON output. Built-in worker is intentionally synthetic.
 - `queueguard_api/`: loopback HTTP adapter with typed request/response definitions, validation, error mapping, bounded requests and graceful shutdown. Network/process capabilities are confined to the server package's dependency declaration; it does not run subprocess jobs.
-- `scripts/`: pinned compiler bootstrap/wrapper and black-box test harnesses. Python harnesses only verify the native Blood binaries; the queue, SQLite adapter, API, and workers are Blood.
+- `scripts/`: pinned compiler bootstrap/wrapper and black-box test harnesses. Python harnesses only verify the native Blood binaries; the queue, SQLite adapter, API, and workers are Blood. GitHub Linguist currently ignores the .blood extension in this repository; at the verified implementation commit it counted only Python and shell, despite 671 lines of Blood versus 240 Python lines. Python supports toolchain installation and independent process-level tests, not business logic.
 
 Each SQLite write mutation uses a transaction. Job IDs are database generated. An idempotency key persists uniquely; duplicate submission with matching input returns the existing record; mismatched payload or attempts limit is rejected. A claim increments the attempt number and fencing token, associates the worker and expiry. Completion, failure, or renewal must match the currently running job's worker and token and precede lease expiry. Expired jobs are reclaimed in bounded batches of 100; if the attempt budget is exhausted they enter dead state. A terminal successful result cannot be overwritten. Event rows are recorded in the same transaction as each state mutation.
 
